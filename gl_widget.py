@@ -14,9 +14,11 @@ from dataclasses import dataclass
 
 import numpy as np
 from OpenGL import GL as gl
-from PySide6.QtCore import QPointF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QMouseEvent, QOpenGLContext, QPainter, QPen, QSurfaceFormat, QWheelEvent
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
+
+import scale_bar
 
 MAX_CHANNELS = 8
 _SHADER_DIR = os.path.join(os.path.dirname(__file__), "shaders")
@@ -42,6 +44,17 @@ class ChannelState:
     # True while black/white still come from auto-contrast, i.e. the user
     # hasn't hand-tuned them; such channels follow the auto-headroom knob.
     auto: bool = False
+
+
+def orientation_matrix(rotation: int, flip: bool) -> np.ndarray:
+    """2×2 map from displayed to source image coordinates (centered on the
+    image, y down, in units of the image size) for an image rotated
+    `rotation` degrees clockwise and then, if `flip`, mirrored left-right."""
+    m = np.diag([-1.0, 1.0]) if flip else np.eye(2)
+    ccw90 = np.array([[0.0, 1.0], [-1.0, 0.0]])
+    for _ in range((rotation // 90) % 4):
+        m = ccw90 @ m
+    return m
 
 
 def default_gl_format() -> QSurfaceFormat:
@@ -185,6 +198,14 @@ class CompositeGLWidget(QOpenGLWidget):
         self._downsampled = False
         self._downsample_step = 1
         self._pixel_size_um: float | None = None
+        # Display orientation. Image coordinates used by callers (ROIs,
+        # measurements) always refer to the unrotated source image.
+        self._rotation = 0
+        self._flip = False
+        self._orient = np.eye(2)
+        self._show_scale_bar = True
+        # On screen only: show just this channel (exports always composite).
+        self._view_channel: int | None = None
 
         self._zoom = 1.0
         self._pan = [0.0, 0.0]
@@ -207,7 +228,7 @@ class CompositeGLWidget(QOpenGLWidget):
     # ------------------------------------------------------------------
     def initializeGL(self):
         self._program = _compile_program("composite.vert", "composite.frag")
-        names = ["uScale", "uPan", "uCount"] + [
+        names = ["uScale", "uPan", "uOrient", "uCount"] + [
             f"{u}[{i}]" for u in _PER_CHANNEL_UNIFORMS for i in range(MAX_CHANNELS)
         ]
         self._uniforms = {n: gl.glGetUniformLocation(self._program, n) for n in names}
@@ -250,11 +271,12 @@ class CompositeGLWidget(QOpenGLWidget):
     # ------------------------------------------------------------------
     # Data loading
     # ------------------------------------------------------------------
-    def set_image(self, nd2_image, states: list[ChannelState]):
+    def set_image(self, nd2_image, states: list[ChannelState], orientation: tuple[int, bool] = (0, False)):
         """Display `nd2_image` with `states` (one per channel, in channel
-        order). Uses its pre-uploaded textures (`nd2_image.gpu`, taking
-        ownership) if a loader thread made them, else uploads now. Deciding
-        the states is the caller's job, so the screen and exports agree.
+        order), rotated/flipped per `orientation` (see `set_orientation`).
+        Uses its pre-uploaded textures (`nd2_image.gpu`, taking ownership) if
+        a loader thread made them, else uploads now. Deciding the states is
+        the caller's job, so the screen and exports agree.
         """
         self.makeCurrent()
         if self._textures:
@@ -271,6 +293,7 @@ class CompositeGLWidget(QOpenGLWidget):
         self._img_h = -(-nd2_image.height // step)
         self._downsample_step = step
         self._pixel_size_um = nd2_image.pixel_size_um
+        self._set_orientation(*orientation)
         self._zoom = 1.0
         self._pan = [0.0, 0.0]
         self._measure_points = []
@@ -319,6 +342,35 @@ class CompositeGLWidget(QOpenGLWidget):
         self._pan = [0.0, 0.0]
         self.update()
 
+    def _set_orientation(self, rotation: int, flip: bool):
+        self._rotation = rotation % 360
+        self._flip = flip
+        self._orient = orientation_matrix(self._rotation, flip)
+
+    def set_orientation(self, rotation: int, flip: bool):
+        """Show the image rotated `rotation` degrees clockwise (a multiple of
+        90), then mirrored left-right if `flip`. Resets the view."""
+        self._set_orientation(rotation, flip)
+        self.reset_view()
+
+    def set_view_channel(self, index: int | None):
+        """Show only channel `index` on screen (regardless of whether it's in
+        the composite), or the composite for None. Renders for export are
+        unaffected."""
+        self._view_channel = index
+        self.update()
+
+    def set_scale_bar_visible(self, on: bool):
+        self._show_scale_bar = on
+        self.update()
+
+    def um_per_image_px(self) -> float | None:
+        """Micrometers per pixel of the image as uploaded (None if the file
+        has no calibration)."""
+        if not self._pixel_size_um:
+            return None
+        return self._pixel_size_um * self._downsample_step
+
     def set_measure_mode(self, on: bool):
         self._measure_mode = on
         self._measure_points = []
@@ -354,15 +406,15 @@ class CompositeGLWidget(QOpenGLWidget):
         fit_sx = base_sx / self._zoom if self._zoom else base_sx
         fit_sy = base_sy / self._zoom if self._zoom else base_sy
 
-        frac_w = max(w / self._img_w, 1e-6)
-        frac_h = max(h / self._img_h, 1e-6)
+        (u0, v0), (u1, v1) = self._src_to_view_uv(x, y), self._src_to_view_uv(x + w, y + h)
+        frac_w = max(abs(u1 - u0), 1e-6)
+        frac_h = max(abs(v1 - v0), 1e-6)
         zoom_x = fill / (frac_w * fit_sx) if fit_sx else 1.0
         zoom_y = fill / (frac_h * fit_sy) if fit_sy else 1.0
         self._zoom = max(0.1, min(60.0, min(zoom_x, zoom_y)))
 
         sx, sy = self._compute_scale(self.width(), self.height())
-        cx, cy = x + w / 2.0, y + h / 2.0
-        u, v = cx / self._img_w, cy / self._img_h
+        u, v = (u0 + u1) / 2.0, (v0 + v1) / 2.0
         apos_x, apos_y = 2.0 * u - 1.0, 1.0 - 2.0 * v
         self._pan = [-apos_x * sx, -apos_y * sy]
         self.update()
@@ -370,10 +422,28 @@ class CompositeGLWidget(QOpenGLWidget):
     # ------------------------------------------------------------------
     # Rendering
     # ------------------------------------------------------------------
+    def _view_size(self) -> tuple[int, int]:
+        """Width and height of the image as displayed (i.e. after rotation)."""
+        if self._rotation % 180:
+            return self._img_h, self._img_w
+        return self._img_w, self._img_h
+
+    def _src_to_view_uv(self, px: float, py: float) -> tuple[float, float]:
+        """Source image pixel -> displayed image coordinates in [0, 1]."""
+        if not self._img_w or not self._img_h:
+            return 0.0, 0.0
+        u, v = self._orient.T @ np.array([px / self._img_w - 0.5, py / self._img_h - 0.5]) + 0.5
+        return float(u), float(v)
+
+    def _view_uv_to_src(self, u: float, v: float) -> tuple[float, float]:
+        su, sv = self._orient @ np.array([u - 0.5, v - 0.5]) + 0.5
+        return float(su) * self._img_w, float(sv) * self._img_h
+
     def _compute_scale(self, vp_w: int, vp_h: int) -> tuple[float, float]:
         if not self._img_w or not self._img_h or not vp_w or not vp_h:
             return 1.0, 1.0
-        img_aspect = self._img_w / self._img_h
+        view_w, view_h = self._view_size()
+        img_aspect = view_w / view_h
         vp_aspect = vp_w / vp_h
         if img_aspect > vp_aspect:
             sx = self._zoom
@@ -383,24 +453,24 @@ class CompositeGLWidget(QOpenGLWidget):
             sx = self._zoom * img_aspect / vp_aspect
         return sx, sy
 
-    def _screen_to_image(self, sx: float, sy: float) -> tuple[float, float]:
-        """Map a widget-space point (e.g. a mouse click) to image pixel coordinates."""
+    def _screen_to_view_uv(self, sx: float, sy: float) -> tuple[float, float]:
         w, h = self.width(), self.height()
         scale_x, scale_y = self._compute_scale(w, h)
         ndc_x = -1.0 + 2.0 * sx / w if w else 0.0
         ndc_y = 1.0 - 2.0 * sy / h if h else 0.0
         apos_x = (ndc_x - self._pan[0]) / scale_x if scale_x else 0.0
         apos_y = (ndc_y - self._pan[1]) / scale_y if scale_y else 0.0
-        u = (apos_x + 1.0) / 2.0
-        v = (1.0 - apos_y) / 2.0
-        return u * self._img_w, v * self._img_h
+        return (apos_x + 1.0) / 2.0, (1.0 - apos_y) / 2.0
+
+    def _screen_to_image(self, sx: float, sy: float) -> tuple[float, float]:
+        """Map a widget-space point (e.g. a mouse click) to source image pixel coordinates."""
+        return self._view_uv_to_src(*self._screen_to_view_uv(sx, sy))
 
     def _image_to_screen(self, px: float, py: float) -> tuple[float, float]:
         """Inverse of `_screen_to_image`, for drawing overlays at the right spot."""
         w, h = self.width(), self.height()
         scale_x, scale_y = self._compute_scale(w, h)
-        u = px / self._img_w if self._img_w else 0.0
-        v = py / self._img_h if self._img_h else 0.0
+        u, v = self._src_to_view_uv(px, py)
         apos_x = 2.0 * u - 1.0
         apos_y = 1.0 - 2.0 * v
         ndc_x = apos_x * scale_x + self._pan[0]
@@ -419,15 +489,18 @@ class CompositeGLWidget(QOpenGLWidget):
             dist_um = dist_px * self._downsample_step * self._pixel_size_um
         return dist_px, dist_um
 
-    def _draw(self, vp_w: int, vp_h: int):
+    def _draw(self, vp_w: int, vp_h: int, view_channel: int | None = None):
         sx, sy = self._compute_scale(vp_w, vp_h)
-        self._draw_with_transform(sx, sy, self._pan[0], self._pan[1])
+        self._draw_with_transform(sx, sy, self._pan[0], self._pan[1], view_channel)
 
-    def _draw_with_transform(self, scale_x: float, scale_y: float, pan_x: float, pan_y: float):
+    def _draw_with_transform(self, scale_x: float, scale_y: float, pan_x: float, pan_y: float,
+                             view_channel: int | None = None):
+        """Draw the composite, or only channel `view_channel` if given."""
         u = self._uniforms
         gl.glUseProgram(self._program)
         gl.glUniform2f(u["uScale"], scale_x, scale_y)
         gl.glUniform2f(u["uPan"], pan_x, pan_y)
+        gl.glUniformMatrix2fv(u["uOrient"], 1, gl.GL_TRUE, self._orient.astype(np.float32))
         gl.glUniform1i(u["uCount"], len(self._states))
 
         for i, st in enumerate(self._states):
@@ -436,7 +509,8 @@ class CompositeGLWidget(QOpenGLWidget):
             gl.glBindTexture(gl.GL_TEXTURE_2D, tex)
             gl.glUniform1i(u[f"uTex[{i}]"], i)
             gl.glUniform1i(u[f"uComp[{i}]"], component)
-            gl.glUniform1i(u[f"uEnabled[{i}]"], 1 if st.enabled else 0)
+            shown = st.enabled if view_channel is None else i == view_channel
+            gl.glUniform1i(u[f"uEnabled[{i}]"], 1 if shown else 0)
             gl.glUniform1f(u[f"uBlack[{i}]"], st.black / 65535.0)
             gl.glUniform1f(u[f"uWhite[{i}]"], st.white / 65535.0)
             gl.glUniform1f(u[f"uGamma[{i}]"], st.gamma)
@@ -454,7 +528,7 @@ class CompositeGLWidget(QOpenGLWidget):
         gl.glClear(gl.GL_COLOR_BUFFER_BIT)
         if not self._states:
             return
-        self._draw(self.width(), self.height())
+        self._draw(self.width(), self.height(), self._view_channel)
 
     def _render_offscreen(self, out_w: int, out_h: int, draw_fn) -> np.ndarray:
         """Render into an off-screen FBO of the given size, calling `draw_fn()`
@@ -497,38 +571,55 @@ class CompositeGLWidget(QOpenGLWidget):
         self.doneCurrent()
         return arr
 
-    def render_to_array(self, scale: float = 1.0) -> np.ndarray | None:
-        """Render the full composite off-screen at `scale` * source resolution.
+    def _render_with_states(self, states: list[ChannelState] | None, out_w: int, out_h: int, draw_fn) -> np.ndarray:
+        """`_render_offscreen`, optionally with other channel settings (e.g.
+        a single channel, for figure panels) just for this render."""
+        saved = self._states
+        if states is not None:
+            self._states = list(states[:MAX_CHANNELS])
+        try:
+            return self._render_offscreen(out_w, out_h, draw_fn)
+        finally:
+            self._states = saved
+
+    def render_to_array(self, scale: float = 1.0, states: list[ChannelState] | None = None) -> np.ndarray | None:
+        """Render the full composite off-screen at `scale` * source resolution,
+        as displayed (rotated/flipped).
 
         `scale=1.0` renders at full native resolution; `scale=0.5` renders
         directly at half resolution on the GPU (cheaper than rendering full
         size and shrinking afterwards). Returns an (H, W, 3) uint8 RGB
         numpy array, or None if no image is loaded. Always shows the full
         image regardless of the interactive pan/zoom currently on screen.
+        `states`, if given, replaces the channel settings for this render.
         """
         if not self._states or not self._img_w or not self._img_h:
             return None
-        out_w = max(1, round(self._img_w * scale))
-        out_h = max(1, round(self._img_h * scale))
+        view_w, view_h = self._view_size()
+        out_w = max(1, round(view_w * scale))
+        out_h = max(1, round(view_h * scale))
         saved_zoom, saved_pan = self._zoom, self._pan
         self._zoom, self._pan = 1.0, [0.0, 0.0]
         try:
-            return self._render_offscreen(out_w, out_h, lambda: self._draw(out_w, out_h))
+            return self._render_with_states(states, out_w, out_h, lambda: self._draw(out_w, out_h))
         finally:
             self._zoom, self._pan = saved_zoom, saved_pan
 
-    def render_region_to_array(self, x: float, y: float, w: float, h: float,
-                                scale: float = 1.0) -> np.ndarray | None:
-        """Render just the given image-space rectangle (in current, possibly
-        downsample-adjusted pixel coordinates), scaled by `scale`, filling
-        the whole output. Used for exporting ROI crops."""
+    def render_region_to_array(self, x: float, y: float, w: float, h: float, scale: float = 1.0,
+                               states: list[ChannelState] | None = None) -> np.ndarray | None:
+        """Render just the given rectangle of the source image (in its
+        possibly downsample-adjusted pixel coordinates), as displayed
+        (rotated/flipped), scaled by `scale`, filling the whole output. Used
+        for exporting ROI crops. `states` as for `render_to_array`."""
         if not self._states or not self._img_w or not self._img_h or w <= 0 or h <= 0:
             return None
-        out_w = max(1, round(w * scale))
-        out_h = max(1, round(h * scale))
+        (ua, va), (ub, vb) = self._src_to_view_uv(x, y), self._src_to_view_uv(x + w, y + h)
+        u0, u1 = min(ua, ub), max(ua, ub)
+        v0, v1 = min(va, vb), max(va, vb)
+        view_w, view_h = self._view_size()
+        out_w = max(1, round((u1 - u0) * view_w * scale))
+        out_h = max(1, round((v1 - v0) * view_h * scale))
 
-        u0, u1 = x / self._img_w, (x + w) / self._img_w
-        v0, v1 = y / self._img_h, (y + h) / self._img_h
         apos_x0, apos_x1 = 2.0 * u0 - 1.0, 2.0 * u1 - 1.0
         apos_y0, apos_y1 = 1.0 - 2.0 * v1, 1.0 - 2.0 * v0
         scale_x = 2.0 / (apos_x1 - apos_x0) if apos_x1 != apos_x0 else 1.0
@@ -536,8 +627,8 @@ class CompositeGLWidget(QOpenGLWidget):
         pan_x = -1.0 - apos_x0 * scale_x
         pan_y = -1.0 - apos_y0 * scale_y
 
-        return self._render_offscreen(
-            out_w, out_h,
+        return self._render_with_states(
+            states, out_w, out_h,
             lambda: self._draw_with_transform(scale_x, scale_y, pan_x, pan_y),
         )
 
@@ -552,7 +643,7 @@ class CompositeGLWidget(QOpenGLWidget):
             return
 
         sx, sy = event.position().x(), event.position().y()
-        img_x, img_y = self._screen_to_image(sx, sy)  # point under the cursor, before zoom
+        u, v = self._screen_to_view_uv(sx, sy)  # point under the cursor, before zoom
 
         self._zoom = max(0.1, min(60.0, self._zoom * factor))
 
@@ -560,7 +651,6 @@ class CompositeGLWidget(QOpenGLWidget):
         # zooming, instead of the view re-centering on the image's middle.
         w, h = self.width(), self.height()
         scale_x, scale_y = self._compute_scale(w, h)
-        u, v = img_x / self._img_w, img_y / self._img_h
         apos_x, apos_y = 2.0 * u - 1.0, 1.0 - 2.0 * v
         ndc_x = -1.0 + 2.0 * sx / w if w else 0.0
         ndc_y = 1.0 - 2.0 * sy / h if h else 0.0
@@ -640,15 +730,35 @@ class CompositeGLWidget(QOpenGLWidget):
     # ------------------------------------------------------------------
     def paintEvent(self, event):
         super().paintEvent(event)
-        if not self._measure_points and not self._rois and not self._roi_drag_start:
+        um_per_px = self._screen_um_per_px()
+        if not self._measure_points and not self._rois and not self._roi_drag_start and um_per_px is None:
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
 
         self._paint_measure_overlay(painter)
         self._paint_roi_overlay(painter)
+        if um_per_px is not None:
+            scale_bar.paint(painter, self.width(), self.height(), um_per_px, margin=16)
 
         painter.end()
+
+    def _screen_um_per_px(self) -> float | None:
+        """Micrometers per screen pixel at the current zoom, if a calibrated
+        image is shown with the scale bar on."""
+        um = self.um_per_image_px()
+        if not self._show_scale_bar or not self._states or um is None or not self.width():
+            return None
+        scale_x, _ = self._compute_scale(self.width(), self.height())
+        shown_w = scale_x * self.width()  # on-screen width of the whole image
+        return um * self._view_size()[0] / shown_w if shown_w else None
+
+    def _screen_rect(self, x: float, y: float, w: float, h: float) -> QRectF:
+        """On-screen rectangle of a source-image rectangle (still axis-aligned
+        after rotating by multiples of 90 degrees)."""
+        xa, ya = self._image_to_screen(x, y)
+        xb, yb = self._image_to_screen(x + w, y + h)
+        return QRectF(min(xa, xb), min(ya, yb), abs(xb - xa), abs(yb - ya))
 
     def _paint_measure_overlay(self, painter: QPainter):
         if not self._measure_points:
@@ -673,17 +783,14 @@ class CompositeGLWidget(QOpenGLWidget):
         painter.setBrush(Qt.NoBrush)
         roi_pen = QPen(QColor(0, 230, 180), 2)
         for roi in self._rois:
-            x0, y0 = self._image_to_screen(roi.x, roi.y)
-            x1, y1 = self._image_to_screen(roi.x + roi.w, roi.y + roi.h)
+            rect = self._screen_rect(roi.x, roi.y, roi.w, roi.h)
             painter.setPen(roi_pen)
-            painter.drawRect(x0, y0, x1 - x0, y1 - y0)
+            painter.drawRect(rect)
             painter.setPen(QPen(QColor(255, 255, 255)))
-            painter.drawText(QPointF(min(x0, x1) + 4, min(y0, y1) + 16), roi.name)
+            painter.drawText(rect.topLeft() + QPointF(4, 16), roi.name)
 
         if self._roi_drag_start is not None and self._roi_drag_current is not None:
             (ix1, iy1), (ix2, iy2) = self._roi_drag_start, self._roi_drag_current
-            x0, y0 = self._image_to_screen(min(ix1, ix2), min(iy1, iy2))
-            x1, y1 = self._image_to_screen(max(ix1, ix2), max(iy1, iy2))
-            pen = QPen(QColor(255, 150, 0), 2, Qt.DashLine)
-            painter.setPen(pen)
-            painter.drawRect(x0, y0, x1 - x0, y1 - y0)
+            rect = self._screen_rect(min(ix1, ix2), min(iy1, iy2), abs(ix2 - ix1), abs(iy2 - iy1))
+            painter.setPen(QPen(QColor(255, 150, 0), 2, Qt.DashLine))
+            painter.drawRect(rect)

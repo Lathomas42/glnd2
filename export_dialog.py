@@ -1,4 +1,5 @@
-"""Export dialog: scope, LUT preset, downsample factor, format, destination."""
+"""Export dialog: scope, figure panels, scale bar, LUT preset, downsample factor,
+format, destination."""
 from __future__ import annotations
 
 import os
@@ -39,10 +40,14 @@ class ExportOptions:
     fmt: str  # ".png" or ".tif"
     out_dir: str
     export_rois: bool = False
+    panels: bool = False  # each visible channel on its own, plus the merge
+    grayscale: bool = False  # panels in gray instead of the channel color
+    scale_bar: bool = True
 
 
 class ExportDialog(QDialog):
-    def __init__(self, default_dir: str, parent=None):
+    def __init__(self, default_dir: str, panels: bool = False, grayscale: bool = False,
+                 scale_bar: bool = True, has_calibration: bool = True, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Export")
         self._preset_path: str | None = None
@@ -61,6 +66,25 @@ class ExportDialog(QDialog):
 
         self.roi_check = QCheckBox("Export ROI crops only (named by ROI, instead of the full composite)")
         form.addRow("", self.roi_check)
+
+        # Figure panels
+        self.output_combo = QComboBox()
+        self.output_combo.addItems(["Composite", "Figure panels: each visible channel + merge"])
+        self.output_combo.setCurrentIndex(1 if panels else 0)
+        self.panel_color_combo = QComboBox()
+        self.panel_color_combo.addItems(["Channel colors", "Grayscale"])
+        self.panel_color_combo.setCurrentIndex(1 if grayscale else 0)
+        self.output_combo.currentIndexChanged.connect(
+            lambda i: self.panel_color_combo.setEnabled(i == 1))
+        self.panel_color_combo.setEnabled(panels)
+        form.addRow("Output:", self.output_combo)
+        form.addRow("Single-channel panels:", self.panel_color_combo)
+
+        self.scale_bar_check = QCheckBox("Scale bar")
+        self.scale_bar_check.setChecked(scale_bar)
+        if not has_calibration:
+            self.scale_bar_check.setToolTip("This file has no pixel calibration, so it can't get a scale bar.")
+        form.addRow("", self.scale_bar_check)
 
         # LUT preset
         preset_row = QHBoxLayout()
@@ -147,4 +171,7 @@ class ExportDialog(QDialog):
             fmt=fmt,
             out_dir=self.out_dir_edit.text() or ".",
             export_rois=self.roi_check.isChecked(),
+            panels=self.output_combo.currentIndex() == 1,
+            grayscale=self.panel_color_combo.currentIndex() == 1,
+            scale_bar=self.scale_bar_check.isChecked(),
         )

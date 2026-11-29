@@ -63,6 +63,34 @@ the carried-over settings, in a hidden view so the screen isn't disturbed.
 The next file in the list is read ahead in the background, so **Next ▶** only
 has to upload it to the GPU.
 
+## Browsing a folder
+
+- **Thumbnails** in the file list preview each file with the LUTs it would
+  open with, and follow your edits. They're made in the background (a few
+  seconds for a folder of 2 GB files) and cached per user, so reopening a
+  folder is instant. Untick **Thumbnails** to hide them.
+- **Tags & Notes** (right-hand panel): comma-separated tags (autocompleted from
+  the folder's other tags) and free-text notes per file. Tags show under the
+  file name, ✎ marks a note (hover to read it), and the **Filter** box above the
+  list matches names, tags and notes; Prev/Next skip filtered-out files.
+- **⟲ / ⟳** (`[` / `]`) rotate the displayed file 90°, **Flip** (`F`) mirrors
+  it. Each file remembers its orientation; exports, thumbnails and ROIs follow it.
+
+## Viewing one channel
+
+The tabs under the image switch between the **Composite** and any single
+channel on its own (in its color, with its current levels), which is handy for
+tuning one channel. The tab you pick stays selected as you move between files.
+It only changes what's on screen: the composite, thumbnails and exports keep
+the channels ticked in the channel list.
+
+| Key | Action |
+|---|---|
+| `Ctrl+1`–`Ctrl+8` | View that channel alone (press again for the composite) |
+| `Ctrl+0` | Composite |
+| `1`–`8` | Add/remove that channel from the composite |
+| `0` | Add all channels to the composite |
+
 ## Other features
 
 - Per-channel controls: visibility, color, black/white point, gamma, histogram
@@ -71,8 +99,13 @@ has to upload it to the GPU.
   (**Save Palette…**, stored in `palettes/` when run from source, or the user
   data folder for the downloaded app: `%APPDATA%\glnd2`,
   `~/Library/Application Support/glnd2`, `~/.local/share/glnd2`)
+- **Scale Bar** (`B`): a round-number µm/mm bar that adapts to the zoom (needs
+  the ND2's pixel calibration)
 - **Export…** (`Ctrl+E`): current file or whole folder, PNG/TIFF, downsampling,
-  optional preset, or just the ROI rectangles
+  optional preset, or just the ROI rectangles; optionally with a scale bar
+  burned in, and as **figure panels**: each visible channel on its own (in its
+  color or grayscale) plus the merge, named `<file>_<channel>.png` and
+  `<file>_merge.png`
 - **Measure** (`Ctrl+M`): two-click ruler in µm (from the ND2's calibration)
 - **Draw ROI** (`Ctrl+R`): named rectangles, listed in the ROIs panel; click one
   to jump to it
@@ -82,6 +115,10 @@ has to upload it to the GPU.
 
 - `glnd2_luts/<file>.json`: per-file saved LUTs
 - `glnd2_rois.json`: ROIs for the folder
+- `glnd2_fileinfo.json`: each file's orientation, tags and notes
+
+Thumbnails are cached per user instead (`%LOCALAPPDATA%\glnd2`,
+`~/Library/Caches/glnd2`, `~/.cache/glnd2`) and can be deleted any time.
 
 ## Layout
 
@@ -90,7 +127,9 @@ has to upload it to the GPU.
 - `gl_widget.py` + `shaders/`: GPU compositor
 - `channel_panel.py`: per-channel LUT controls
 - `nd2_loader.py`: ND2 reading, intensity stats, auto-contrast, palettes
-- `export_dialog.py`, `roi_store.py`, `file_lut_store.py`
+- `thumbnails.py`: thumbnail extraction, cache, CPU compositing
+- `scale_bar.py`, `notes_panel.py`, `export_dialog.py`
+- `roi_store.py`, `file_lut_store.py`, `file_info_store.py`: sidecar files
 - `icons/`: app icon (`glnd2.svg`; `make_icons.py` regenerates the rest)
 - `glnd2.spec`, `installer/glnd2.iss`: PyInstaller build and Windows installer
 
